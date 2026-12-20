@@ -1,9 +1,10 @@
 """How big a place is, in km across: the first component of every radius.
 
 Whenever a candidate carries a real OSM / Overture polygon bounding box (Italy OSM/Overture
-or global Overture extents), the uncertainty radius is the Chapman & Wieczorek distance
-from the reported point to the farthest corner of the feature's polygon bbox
-(`polygon_radius_km`).
+or global Overture extents), the uncertainty radius is derived directly from the polygon's
+bounding box (`polygon_radius_km`): the semi-major span `max(w, h) / 2` for compact
+settlements (`fclass == 'P'`) and the half-diagonal `diag / 2` for linear, irregular, or
+regional features — avoiding off-center corner blowup when a town sits on a coast or edge.
 
 Otherwise, first- or second-level units and countries are measured from their own GeoNames
 settlements (5th to 95th percentile), and every other place takes the typical size of its
@@ -100,17 +101,31 @@ def has_polygon(c: Candidate) -> bool:
 
 
 def polygon_radius_km(c: Candidate) -> float | None:
-    """Chapman & Wieczorek radius from `c`'s point to the farthest polygon bbox corner."""
+    """Radius from `c`'s polygon bounding box: `max(width, height) / 2` for compact
+    settlements (`fclass == 'P'`) and `diagonal / 2` for linear/irregular/regional features."""
     if c.bbox is not None:
         y0, x0, y1, x1 = c.bbox
-        return max(km_between(c.lat, c.lon, y, x) for y in (y0, y1) for x in (x0, x1))
+        if c.fclass == "P":
+            mid_y = (y0 + y1) / 2.0
+            mid_x = (x0 + x1) / 2.0
+            w = km_between(mid_y, x0, mid_y, x1)
+            h = km_between(y0, mid_x, y1, mid_x)
+            return max(w, h) / 2.0
+        return km_between(y0, x0, y1, x1) / 2.0
     if c.extent_km is not None:
         return c.extent_km / 2.0
     return None
 
 
+def typical_size_km(c: Candidate) -> float:
+    """Feature-code typical diameter (km), ignoring enclosing administrative/polygon extents."""
+    if c.fcode in TYPICAL_KM:
+        return float(TYPICAL_KM[c.fcode])
+    return float(CLASS_KM.get(c.fclass or "", 5))
+
+
 def size_km(c: Candidate) -> float:
-    """Diameter of the place, km (real polygon extent in Italy; GeoNames elsewhere)."""
+    """Diameter of the place, km (real polygon extent where available; GeoNames elsewhere)."""
     poly_r = polygon_radius_km(c)
     if poly_r is not None:
         return max(0.5, 2.0 * poly_r)
@@ -120,9 +135,7 @@ def size_km(c: Candidate) -> float:
         return measured_km(c.cc, c.admin1) or 150.0
     if c.cc and c.fcode in ("ADM2", "ADM2H") and c.admin1 and c.admin2:
         return measured_km(c.cc, c.admin1, c.admin2) or 60.0
-    if c.fcode in TYPICAL_KM:
-        return float(TYPICAL_KM[c.fcode])
-    return float(CLASS_KM.get(c.fclass or "", 5))
+    return typical_size_km(c)
 
 
 def is_unit(c: Candidate) -> bool:

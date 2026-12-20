@@ -82,7 +82,23 @@ def test_offset_between_and_one_end_geometry():
     pt_one = geometry.locate({"A": a, "B": None}, [rel_bet], ["B"])
     assert (pt_one.lat, pt_one.lon) == (44.0, 9.0)
     assert pt_one.parts["one end not found"] == geometry.ONE_END_KM
-    assert pt_one.parts["unmatched name"] == geometry.MICROTOPONYM_KM
+    assert pt_one.parts["unmatched name"] == pytest.approx(1.0)  # hypot(4, 3) - 4
+
+    # Small point anchor adds MICROTOPONYM_KM linearly; enclosing unit adds no external halo.
+    pt_small = geometry.locate({"A": a}, [], ["Subsite"])
+    assert pt_small.parts["unmatched name"] == geometry.MICROTOPONYM_KM
+    reg = _cand("Reg", 44.0, 9.0, fclass="A", fcode="ADM1", bbox=(43.5, 8.5, 44.5, 9.5))
+    pt_reg = geometry.locate({"Reg": reg}, [], ["Subsite"])
+    assert "unmatched name" not in pt_reg.parts
+    assert pt_reg.radius_km == pytest.approx(extent.polygon_radius_km(reg) + geometry.PRECISION_KM)
+
+    # Off-center settlement polygon uses bbox semi-major span (not farthest corner);
+    # `between` caps municipality endpoint polygons to urban extent rather than rural exclaves.
+    poly_a = _cand("PA", 44.0, 9.0, fcode="PPLA3", bbox=(43.5, 8.9, 44.02, 9.2))
+    assert extent.polygon_radius_km(poly_a) < km_between(43.5, 8.9, 44.02, 9.2) / 2
+    rel_poly = Relation("fra PA e B", "between", "", ["PA", "B"], None, "", "")
+    pt_bet_poly = geometry.locate({"PA": poly_a, "B": b}, [rel_poly], [])
+    assert pt_bet_poly.radius_km == pytest.approx(half + 1.5 + geometry.PRECISION_KM)
 
 
 def test_elevation_conversion_quota_metric_and_implausible_span_filter():

@@ -125,7 +125,7 @@ def build(source: Path = SOURCE, database: Path = DATABASE) -> dict:
 
     diag_expr = _italy._hav_sql("bbox_ymin", "bbox_xmin", "bbox_ymax", "bbox_xmax")
     gext_expr = _italy._extent_sql(
-        "g.lat", "g.lon", "m.bbox_ymin", "m.bbox_xmin", "m.bbox_ymax", "m.bbox_xmax",
+        "g.fclass", "m.bbox_ymin", "m.bbox_xmin", "m.bbox_ymax", "m.bbox_xmax",
     )
 
     # 1. Load real polygon bboxes from global Overture land/water/places (`overture.parquet`)
@@ -194,16 +194,21 @@ def build(source: Path = SOURCE, database: Path = DATABASE) -> dict:
               and {diag_expr} >= {MIN_POLY_DIAG_KM}
         """)
         # Fallback cross-class mapping (lower priority so exact `locality` polygons always
-        # win over enclosing counties/regions, e.g. City of Geneva 8.6 km beats Canton 46 km):
-        #   - `locality` -> A/ADM3 (prio 1)
-        #   - `localadmin` -> P/PPL (prio 1)
-        #   - `county` / `region` (<=80 km diag) -> P/PPL (prio 2; city-states like Berlin/Vienna)
+        # win over enclosing units, e.g. City of Geneva 8 km beats Canton 38 km):
+        #   - `locality`   -> A/ADM3 (prio 1)
+        #   - `localadmin` -> P/PPL  (prio 1)
+        #   - `region` (<= 60 km diag) -> P/PPLC (prio 2; strictly national-capital city-states
+        #     like Berlin, Vienna, Prague, Oslo — never counties onto regular towns/cities).
         parts.append(f"""
             select
                 cc,
                 {_geo.key_sql('name')} as k,
                 case when subtype = 'locality' then 'A' else 'P' end as fclass,
-                case when subtype = 'locality' then 'ADM3' else 'PPL' end as fcode,
+                case
+                    when subtype = 'locality' then 'ADM3'
+                    when subtype = 'localadmin' then 'PPL'
+                    else 'PPLC'
+                end as fcode,
                 case when subtype in ('locality', 'localadmin') then 1 else 2 end as prio,
                 'overture_div'::varchar as source,
                 'ovdiv:' || source_id as source_id,
@@ -211,7 +216,7 @@ def build(source: Path = SOURCE, database: Path = DATABASE) -> dict:
                 {diag_expr} as diag_km
             from read_parquet('{div_path}')
             where ((subtype in ('locality', 'localadmin'))
-                   or (subtype in ('county', 'region') and {diag_expr} <= 80.0))
+                   or (subtype = 'region' and {diag_expr} <= 60.0))
               and cc is not null and name is not null
               and bbox_xmax > bbox_xmin and bbox_ymax > bbox_ymin
               and (bbox_xmax - bbox_xmin) <= 180.0
@@ -259,7 +264,7 @@ def build(source: Path = SOURCE, database: Path = DATABASE) -> dict:
                     d.cc,
                     {_geo.key_sql('n.alternate_name')} as k,
                     'P'::varchar as fclass,
-                    'PPL'::varchar as fcode,
+                    case when d.subtype = 'region' then 'PPLC' else 'PPL' end as fcode,
                     case when d.subtype in ('locality', 'localadmin') then 1 else 2 end as prio,
                     'overture_div'::varchar as source,
                     'ovdiv:' || d.source_id as source_id,
@@ -269,7 +274,7 @@ def build(source: Path = SOURCE, database: Path = DATABASE) -> dict:
                 join read_parquet('{un_glob}', hive_partitioning=true) n
                   on n.place_id = d.division_id and n.country_code = d.cc
                 where ((d.subtype in ('locality', 'localadmin'))
-                       or (d.subtype in ('county', 'region') and {div_diag} <= 80.0))
+                       or (d.subtype = 'region' and {div_diag} <= 60.0))
                   and n.alternate_name is not null
                   and length(n.alternate_name) between 2 and 80
                   and d.bbox_xmax > d.bbox_xmin and d.bbox_ymax > d.bbox_ymin
@@ -280,7 +285,11 @@ def build(source: Path = SOURCE, database: Path = DATABASE) -> dict:
     con.execute("create temp table poly_raw as " + "\nunion all\n".join(parts))
 
     # 2. Match GeoNames places (all countries) against poly_raw on (cc, folded_name, fclass)
-    #    with point-inside/near bbox guard (0.08 deg for fine features, 0.5 deg for ADM1/PCLI).
+    #    requiring point containment (small rounding tolerance: 0.01 deg ~1 km for P/T/L/V/S,
+    #    0.02 deg ~2 km for H, 0.10 deg for A). Prefer exact feature tier (PPLX -> neighborhoods,
+    #    settlements -> locality before localadmin before neighborhood) and tightest matching
+    #    polygon for P/T/L/V/S while keeping full polygon extent for A/H.
+    tol_expr = "case when g.fclass = 'A' then 0.10 when g.fclass = 'H' then 0.02 else 0.01 end"
     con.execute(f"""
         create table geonames_extents as
         with gn_keys as (
@@ -298,15 +307,22 @@ def build(source: Path = SOURCE, database: Path = DATABASE) -> dict:
                    p.diag_km,
                    row_number() over (
                        partition by g.geonameid
-                       order by p.prio asc, (p.fcode = g.fcode) desc, p.diag_km desc, p.source_id asc
+                       order by
+                           case
+                               when g.fclass = 'P' and g.fcode <> 'PPLX' and p.fcode = 'PPLX'
+                               then 3 else p.prio
+                           end asc,
+                           (p.fcode = g.fcode) desc,
+                           case when g.fclass in ('A', 'H') then -p.diag_km
+                                else p.diag_km end asc,
+                           p.source_id asc
                    ) as rn
             from gn_keys g
             join poly_raw p
               on p.cc = g.cc and p.k = g.k and p.fclass = g.fclass
-            where g.lat between p.bbox_ymin - (case when g.fclass = 'A' then 0.5 else 0.08 end)
-                            and p.bbox_ymax + (case when g.fclass = 'A' then 0.5 else 0.08 end)
-              and g.lon between p.bbox_xmin - (case when g.fclass = 'A' then 0.5 else 0.08 end)
-                            and p.bbox_xmax + (case when g.fclass = 'A' then 0.5 else 0.08 end)
+            where g.lat between p.bbox_ymin - ({tol_expr}) and p.bbox_ymax + ({tol_expr})
+              and g.lon between p.bbox_xmin - ({tol_expr}) and p.bbox_xmax + ({tol_expr})
+              and (p.fcode <> 'PPLC' or g.fcode = 'PPLC')
               and (
                   g.fclass <> 'A'
                   or p.fcode = g.fcode

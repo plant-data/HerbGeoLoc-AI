@@ -26,7 +26,14 @@ import re
 from dataclasses import dataclass, field
 
 from georef.candidates.retrieve import Candidate
-from georef.locate.extent import gap_km, has_polygon, is_unit, km_between, size_km
+from georef.locate.extent import (
+    gap_km,
+    has_polygon,
+    is_unit,
+    km_between,
+    size_km,
+    typical_size_km,
+)
 from georef.parsing.ground import fold
 from georef.parsing.schema import Elevation, Relation
 
@@ -204,6 +211,16 @@ def _point_on(c: Candidate, how: str = "place") -> Point:
     half = size_km(c) / 2
     label = "polygon extent" if has_polygon(c) else "extent"
     return Point(c.lat, c.lon, half, [c], how, {label: half})
+
+
+def _add_component(pt: Point, key: str, add_km: float, quadrature: bool = False) -> None:
+    """Add an uncertainty component linearly (point anchors) or in quadrature (extended
+    polygons/corridors where the additional uncertainty is partially nested in the anchor)."""
+    if add_km <= 0:
+        return
+    extra = (math.hypot(pt.radius_km, add_km) - pt.radius_km) if quadrature else add_km
+    pt.radius_km += extra
+    pt.parts[key] = extra
 
 
 #: Coarse enclosing landforms/areas/parks/rivers/municipalities that provide context
@@ -389,17 +406,25 @@ def _relation_point(rel: Relation, anchor) -> tuple[Point, set[int]] | None:
         a, b = ends[0], ends[1]
         lat, lon = midpoint(a, b)
         half = km_between(a.lat, a.lon, b.lat, b.lon) / 2
-        ext = max(size_km(a), size_km(b)) / 2
-        ext_key = "polygon extent" if (has_polygon(a) or has_polygon(b)) else "extent"
+
+        def _end_r(c: Candidate) -> float:
+            r = size_km(c) / 2
+            if c.fclass == "P":
+                return min(r, typical_size_km(c) / 2)
+            return min(r, half) if half > 0 else r
+
+        ext = max(_end_r(a), _end_r(b))
         pt = Point(lat, lon, half + ext + REACH_KM[kind], [a, b], kind,
-                   {"half the distance between the ends": half, ext_key: ext,
+                   {"half the distance between the ends": half, "extent": ext,
                     "reach": REACH_KM[kind]}, replacements=replaced)
         return pt, anchor_ids
     if kind in ("between", "from_to", "along"):
         pt = _point_on(ends[0], kind)
         pt.replacements.update(replaced)
-        pt.radius_km += ONE_END_KM
-        pt.parts["one end not found"] = ONE_END_KM
+        _add_component(
+            pt, "one end not found", ONE_END_KM,
+            quadrature=has_polygon(ends[0]) and ends[0].fclass == "P",
+        )
         pt.notes.append("only one end of the relation was found")
         return pt, anchor_ids
     if kind == "offset":
@@ -413,12 +438,20 @@ def _relation_point(rel: Relation, anchor) -> tuple[Point, set[int]] | None:
             how_label = f"{rel.distance:g} {rel.unit.strip()} from".strip()
         else:
             how_label = "offset"
-        pt = _point_on(a, how_label)
+        if dist is not None and rel.direction in BEARING and a.fclass == "P" and has_polygon(a):
+            # Explicit distance+bearing offsets from a town are measured from its urban core,
+            # not from the farthest rural corner of its administrative municipality.
+            half = min(size_km(a), typical_size_km(a)) / 2
+            pt = Point(a.lat, a.lon, half, [a], how_label, {"extent": half})
+        else:
+            pt = _point_on(a, how_label)
         pt.replacements.update(replaced)
         if dist is None:
             pt.notes.append("offset distance or unit unreadable: on the anchor")
-            pt.radius_km += ONE_END_KM
-            pt.parts["unread offset"] = ONE_END_KM
+            _add_component(
+                pt, "unread offset", ONE_END_KM,
+                quadrature=has_polygon(a) and a.fclass == "P",
+            )
         elif rel.direction in BEARING:
             pt.lat, pt.lon = destination(a.lat, a.lon, dist, BEARING[rel.direction])
             sideways = dist * math.sin(math.radians(22.5))
@@ -434,8 +467,10 @@ def _relation_point(rel: Relation, anchor) -> tuple[Point, set[int]] | None:
     pt = _point_on(ends[0], kind)
     pt.replacements.update(replaced)
     reach = REACH_KM.get(kind, 2.0)
-    pt.radius_km += reach
-    pt.parts["reach of the relation"] = reach
+    _add_component(
+        pt, "reach of the relation", reach,
+        quadrature=has_polygon(ends[0]) and ends[0].fclass == "P",
+    )
     return pt, anchor_ids
 
 
@@ -488,9 +523,15 @@ def _inside_town(c: Candidate, town: Candidate) -> bool:
 
 def _finalize(pt: Point, unmatched_fine: list[str]) -> Point:
     if unmatched_fine:
-        pt.radius_km += MICROTOPONYM_KM
-        pt.parts["unmatched name"] = MICROTOPONYM_KM
         pt.notes.append("not found in gazetteer: " + ", ".join(unmatched_fine))
+        # An unmatched microtoponym inside an already-resolved enclosing unit (country/ADM1/ADM2)
+        # lies within that unit; on an extended polygon/corridor (> MICROTOPONYM_KM) combine in
+        # quadrature rather than adding a 3 km halo outside its border.
+        if not all(is_unit(c) for c in pt.on):
+            _add_component(
+                pt, "unmatched name", MICROTOPONYM_KM,
+                quadrature=pt.radius_km > MICROTOPONYM_KM,
+            )
     pt.radius_km += PRECISION_KM
     pt.parts["coordinate precision"] = PRECISION_KM
     return pt

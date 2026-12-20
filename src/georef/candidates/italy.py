@@ -67,13 +67,17 @@ def _hav_sql(la1: str, lo1: str, la2: str, lo2: str) -> str:
     )
 
 
-def _extent_sql(lat: str, lon: str, y0: str, x0: str, y1: str, x1: str) -> str:
-    """Chapman & Wieczorek polygon diameter (2 * max distance from point to bbox corners)."""
-    c1 = _hav_sql(lat, lon, y0, x0)
-    c2 = _hav_sql(lat, lon, y0, x1)
-    c3 = _hav_sql(lat, lon, y1, x0)
-    c4 = _hav_sql(lat, lon, y1, x1)
-    return f"2.0 * greatest({c1}, {c2}, {c3}, {c4})"
+def _extent_sql(fclass: str, y0: str, x0: str, y1: str, x1: str) -> str:
+    """Bounding-box polygon diameter: `max(width, height)` for compact settlements
+    (`fclass = 'P'`), full bbox diagonal for linear/irregular/regional features.
+    Matches `extent.polygon_radius_km` (radius = extent_km / 2) without off-center
+    corner inflation."""
+    mid_y = f"(({y0}) + ({y1})) / 2.0"
+    mid_x = f"(({x0}) + ({x1})) / 2.0"
+    w = _hav_sql(mid_y, x0, mid_y, x1)
+    h = _hav_sql(y0, mid_x, y1, mid_x)
+    diag = _hav_sql(y0, x0, y1, x1)
+    return f"case when {fclass} = 'P' then greatest({w}, {h}) else {diag} end"
 
 
 def available() -> bool:
@@ -168,8 +172,7 @@ def build(source: Path = SOURCE, database: Path = DATABASE,
     spot_list = ", ".join(f"'{c}'" for c in KEEP_SPOT_CODES)
     ov_list = ", ".join(f"'{c}'" for c in OVERTURE_CODES)
     diag_expr = _hav_sql("bbox_ymin", "bbox_xmin", "bbox_ymax", "bbox_xmax")
-    ext_expr = _extent_sql("latitude", "longitude",
-                           "bbox_ymin", "bbox_xmin", "bbox_ymax", "bbox_xmax")
+    ext_expr = _extent_sql("feature_class", "bbox_ymin", "bbox_xmin", "bbox_ymax", "bbox_xmax")
 
     # 1. Stage all raw IT places with cleaned polygon extents.
     parts: list[str] = []
@@ -436,12 +439,13 @@ def build(source: Path = SOURCE, database: Path = DATABASE,
     features.build_derived(con)
 
     # 5. Match GeoNames IT places to real OSM/Overture Italy polygon extents.
-    #    Match on same folded name + compatible class + GeoNames point within 0.05 deg (~5 km)
-    #    of the polygon bbox. For elongated H/T features (rivers/valleys) split into segments,
-    #    combine matching segments within 0.25 deg of the GeoNames point; otherwise take the
-    #    largest real polygon matching the name and class.
-    gext_expr = _extent_sql("g.lat", "g.lon", "m.bbox_ymin", "m.bbox_xmin",
+    #    Require the GeoNames point to lie inside the polygon bbox (small rounding margin:
+    #    0.01 deg ~1 km for P/T/L/V, 0.02 deg ~2 km for H, 0.10 deg for A). Prefer the
+    #    tightest matching polygon for settlements/localized features and the full extent
+    #    for admin units and hydrographic features.
+    gext_expr = _extent_sql("g.fclass", "m.bbox_ymin", "m.bbox_xmin",
                             "m.bbox_ymax", "m.bbox_xmax")
+    tol_expr = "case when g.fclass = 'A' then 0.10 when g.fclass = 'H' then 0.02 else 0.01 end"
     con.execute(f"""
         create table geonames_extents as
         with gn_it as (
@@ -465,12 +469,15 @@ def build(source: Path = SOURCE, database: Path = DATABASE,
                    p.bbox_ymin, p.bbox_xmin, p.bbox_ymax, p.bbox_xmax,
                    row_number() over (
                        partition by g.geonameid
-                       order by (p.fcode = g.fcode) desc, p.extent_km desc, p.source_id asc
+                       order by (p.fcode = g.fcode) desc,
+                                case when g.fclass in ('A', 'H') then -p.extent_km
+                                     else p.extent_km end asc,
+                                p.source_id asc
                    ) as rn
             from gn_it g
             join poly_it p on p.k = g.k and p.fclass = g.fclass
-            where g.lat between p.bbox_ymin - 0.05 and p.bbox_ymax + 0.05
-              and g.lon between p.bbox_xmin - 0.05 and p.bbox_xmax + 0.05
+            where g.lat between p.bbox_ymin - ({tol_expr}) and p.bbox_ymax + ({tol_expr})
+              and g.lon between p.bbox_xmin - ({tol_expr}) and p.bbox_xmax + ({tol_expr})
               and (g.fclass <> 'A' or p.fcode = g.fcode)
         )
         select m.geonameid,
