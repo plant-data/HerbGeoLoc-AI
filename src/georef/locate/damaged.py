@@ -1,22 +1,27 @@
-"""Dedicated recovery path for damaged transcriptions (`*`, `!`, `?`, or high risk).
+"""Dedicated Stage 4 recovery path for damaged, coarse, or abstained transcriptions.
 
-Strictly gated: clean labels NEVER enter this module, so aggressive wildcard and wide
-OCR-neighbor rules cannot degrade accuracy on well-written labels.
-
-Entry gate (`should_recover`):
-  1. Label carries damaged-transcription signals (`*`, `!`, `doubtful` place, or
-     `parse.transcription_risk == "high"`), AND
-  2. The standard path either abstained, fell back to a coarse region/country (> 50 km)
-     with unmatched places, or landed on an unconfirmed foreign `review` hit.
+Default entry gate (`should_recover`):
+  1. Never enters on heavily truncated `!`-stubs (`_too_fragmented_to_recover`) or
+     already-accepted / fine clean `review` records.
+  2. Fires when:
+       - the standard/corpus path abstained and the label has parsed places or unresolved spans, OR
+       - the standard/corpus path fell back to a coarse `review` (`low` / `very_low`,
+         `radius_km > 50`) with unmatched places, OR
+       - the label carries damaged-transcription signals (`*`, `!`, `doubtful` place, or
+         `parse.transcription_risk == "high"`) and landed on an unconfirmed foreign `review` hit.
 
 Recovery steps (grounded — the LLM never invents names or coordinates):
   1. Wildcard SQL `LIKE` lookup for `!` / `?` spans inside the label's region/country.
   2. Wide OCR-weighted neighbor lookup (`jaro_winkler_similarity >= 0.65`, re-ranked by
      `ocr_distance`) inside the label's region/country (GeoNames + Italy OSM/Overture/WD).
-  3. Grounded Gemma 4 picker selects real gazetteer rows (or `null`) across the garbled
+  3. Grounded LLM picker selects real gazetteer rows (or `null`) across the unmatched
      spans jointly.
-  4. Standard Block 3 scoring + geometry runs on the recovered rows, and every recovered
-     record ALWAYS routes to `review` with `geo.path = "damaged_recovery"`.
+  4. Standard Block 3 scoring + geometry runs on the recovered rows, declining bare
+     country-centroid or same/coarser no-op recoveries. Every recovered record ALWAYS
+     routes to `review` with `geo.path = "damaged_recovery"`: `confidence = "low"` only
+     for fine (`<= 25 km`) tight OCR matches (`ocr_cost <= 1.0`, `ocr_ratio <= 0.15`, no
+     `*`/`!`) strictly contained inside a resolved sub-national `ADM1`/`ADM2` unit, and
+     `confidence = "very_low"` otherwise.
 """
 
 from __future__ import annotations
@@ -41,6 +46,11 @@ VERSION = "damaged-v1"
 MAX_NEIGHBORS = 10
 MIN_JW = 0.65
 MAX_OCR_RATIO = 0.58
+#: Tightly-verified Stage 4 `low`-confidence thresholds (always remains in `review`).
+LOW_MAX_RADIUS_KM = 25.0
+LOW_MAX_OCR_COST = 1.0
+LOW_MAX_OCR_RATIO = 0.15
+_COARSE_ADMIN_FCODES = frozenset({"ADM1", "ADM1H", "ADM2", "ADM2H"})
 #: Modern commercial/camp spot codes that add noise to 19th/20th-century herbarium OCR lookup.
 SKIP_FCODES = frozenset({"HTL", "REST", "MALL", "STDM", "AIRP", "CMPRF", "CARN", "PRKG"})
 
@@ -90,21 +100,76 @@ def _too_fragmented_to_recover(parse: Parse) -> bool:
 
 
 def should_recover(parse: Parse, geo) -> bool:
-    """Strict gate: only damaged labels where the standard path failed or struggled."""
-    if not is_damaged(parse):
-        return False
+    """Default Stage 4 gate: abstained with places, coarse low/very_low with unmatched spans,
+    or damaged labels (`*`/`!`/high risk) that landed on an unconfirmed foreign `review` hit."""
     if _too_fragmented_to_recover(parse):
         return False
+    if "vague_unanchored:abstained" in geo.pathway:
+        return False
     if geo.status == "abstained" or geo.point is None:
-        return True
+        return bool(parse.places or parse.unresolved)
     if geo.status != "review":
         return False
     unmatched = [t for t, c in geo.places if c is None] or list(parse.unresolved)
-    if geo.point.radius_km > 50.0 and unmatched:
+    if geo.point.radius_km > 50.0 and unmatched and (
+        is_damaged(parse) or geo.confidence in ("low", "very_low", None, "")
+    ):
         return True
-    if geo.foreign and (unmatched or not _confirmed_foreign(geo)):
+    if is_damaged(parse) and geo.foreign and (unmatched or not _confirmed_foreign(geo)):
         return True
     return False
+
+
+def _qualifies_for_low(
+    parse: Parse,
+    geo,
+    chosen_pairs: list[tuple[str, Candidate | None]],
+    pt,
+) -> bool:
+    """True when a Stage 4 recovery is tightly verified enough for `low` (still `review`):
+      1. Fine site (`radius_km <= 25`), not a coarse country/ADM1/ADM2 unit or risky micro-code.
+      2. Strictly contained inside a resolved sub-national administrative unit (`ADM1`/`ADM2`)
+         on the label (never country-only, never unanchored).
+      3. Tight orthographic/OCR match (`ocr_cost <= 1.0` and `ocr_ratio <= 0.15`) on every
+         site span, with no `*`/`!` or `doubtful` marker on that span and no discarded conflicts.
+    """
+    if pt is None or not pt.on or pt.radius_km > LOW_MAX_RADIUS_KM or geo.discarded_conflicts:
+        return False
+    found = [(t, c) for t, c in chosen_pairs if c is not None]
+    sites = pt.on
+    if any(
+        c.fcode in COUNTRY_CODES
+        or c.fcode in _COARSE_ADMIN_FCODES
+        or c.fcode in route._RISKY_MICRO_FCODES
+        or (c.fclass == "S" and c.fit >= 1)
+        for c in sites
+    ):
+        return False
+    has_enclosing_unit = any(
+        is_unit(o) and o.fcode not in COUNTRY_CODES
+        and all(contains(o, s) is True for s in sites)
+        for _, o in found if o not in sites
+    )
+    if not has_enclosing_unit:
+        return False
+    place_by_text = {p.text: p for p in parse.places}
+    for s in sites:
+        span = next((t for t, x in found if x is s), "")
+        if not span or "*" in span or "!" in span:
+            return False
+        pl = place_by_text.get(span)
+        if pl is not None and pl.doubtful:
+            return False
+        f_span = fold(span)
+        if not f_span:
+            return False
+        if s.method == "exact" and fold(s.name) == f_span:
+            cost = 0.0
+        else:
+            cost = s.ocr_cost if s.ocr_cost > 0.0 else search.ocr_distance(f_span, fold(s.name))
+        if cost > LOW_MAX_OCR_COST or (cost / len(f_span)) > LOW_MAX_OCR_RATIO:
+            return False
+    return True
 
 
 @lru_cache(maxsize=1)
@@ -579,10 +644,15 @@ def recover(parse: Parse, geo, judge: Judge | None, hints: Hints | None,
         geo.remarks.append("damaged-text recovery contradicted resolved region; declined")
         geo.pathway.append("damaged_recovery:declined")
         return False
-    if geo.point is not None and not switched_cc:
-        if all(is_unit(c) for c in pt.on) and pt.radius_km >= geo.point.radius_km:
-            geo.pathway.append("damaged_recovery:declined")
-            return False
+    # Never recover an abstained/coarse record onto a bare country centroid when finer
+    # places on the label remain unmatched (e.g. country centroid ±500–900 km).
+    if unmatched and all(c.fcode in COUNTRY_CODES for c in pt.on):
+        geo.remarks.append("damaged-text recovery resolved only to a country centroid; declined")
+        geo.pathway.append("damaged_recovery:declined")
+        return False
+    if geo.point is not None and not switched_cc and pt.radius_km >= geo.point.radius_km:
+        geo.pathway.append("damaged_recovery:declined")
+        return False
 
     geo.path = "damaged_recovery"
     geo.places = chosen_pairs
@@ -600,14 +670,28 @@ def recover(parse: Parse, geo, judge: Judge | None, hints: Hints | None,
     if geo.status == "abstained" or geo.point is None:
         geo.pathway[-1] = "damaged_recovery:abstained"
         return False
-    tag = "recovered via damaged-text path (* / !)"
-    if tag not in geo.reasons:
-        geo.reasons.insert(0, tag)
     geo.status = "review"
-    geo.review_priority = "high"
-    geo.confidence = "very_low"
-    if not geo.confidence_reason or tag not in geo.confidence_reason:
+    if _qualifies_for_low(parse, geo, chosen_pairs, pt):
+        tag = "recovered via Stage 4 OCR/fallback recovery (tight match inside enclosing region)"
+        if tag not in geo.reasons:
+            geo.reasons.insert(0, tag)
+        geo.review_priority = "normal"
+        geo.confidence = "low"
         geo.confidence_reason = (
-            f"{tag}; {geo.confidence_reason}" if geo.confidence_reason else tag
+            f"{tag}; unmatched: {', '.join(unmatched)}" if unmatched else tag
         )
+    else:
+        tag = (
+            "recovered via damaged-text path (* / !)"
+            if is_damaged(parse)
+            else "recovered via Stage 4 OCR/fallback recovery"
+        )
+        if tag not in geo.reasons:
+            geo.reasons.insert(0, tag)
+        geo.review_priority = "high"
+        geo.confidence = "very_low"
+        if not geo.confidence_reason or tag not in geo.confidence_reason:
+            geo.confidence_reason = (
+                f"{tag}; {geo.confidence_reason}" if geo.confidence_reason else tag
+            )
     return True

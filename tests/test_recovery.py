@@ -43,6 +43,7 @@ class _FakeJudge:
         self.cache = ReplyCache(None)
         self._content = json.dumps(reply, ensure_ascii=False)
         self.calls = 0
+        self.historical_calls = 0
 
     def get_client(self):
         parent = self
@@ -50,6 +51,12 @@ class _FakeJudge:
         class _Completions:
             def create(self, **kwargs):
                 parent.calls += 1
+                msgs = kwargs.get("messages") or []
+                sys_txt = " ".join(
+                    str(m.get("content", "")) for m in msgs if m.get("role") == "system"
+                )
+                if "moderniz" in sys_txt.lower():
+                    parent.historical_calls += 1
                 msg = SimpleNamespace(content=parent._content)
                 return SimpleNamespace(choices=[SimpleNamespace(message=msg)])
 
@@ -154,6 +161,122 @@ def test_abstain_unconfirmed_foreign_preserves_damaged_recovery_and_multi_place(
     assert g_bad.status == "abstained" and g_bad.point is None
 
 
+def test_stage4_default_gate_blocks_fine_clean_and_vague_abstentions():
+    p_clean = Parse(
+        "Regio Alpha: Vallemont, Borgo Nuovo.",
+        places=[
+            Place("Regio Alpha", "Regio Alpha", "as_written", False),
+            Place("Vallemont", "Vallemont", "as_written", False),
+            Place("Borgo Nuovo", "Borgo Nuovo", "as_written", False),
+        ],
+    )
+    reg = _cand(1, "Regio Alpha", cc="FR", fclass="A", fcode="ADM1", admin1="84")
+    site = _cand(2, "Vallemont", cc="FR", fcode="PPL", admin1="84")
+
+    # Coarse low/very_low (> 50 km) with unmatched -> eligible.
+    g_coarse = Georeference(
+        p_clean.label, "review", confidence="very_low", lat=45.0, lon=5.0, radius_m=120_000,
+        places=[("Regio Alpha", reg), ("Vallemont", None), ("Borgo Nuovo", None)],
+        point=geometry.Point(45.0, 5.0, 120.0, [reg], "place"),
+    )
+    assert damaged.should_recover(p_clean, g_coarse) is True
+
+    # Fine low/very_low (<= 50 km) without damage -> NOT eligible (never downgrades fine sites).
+    g_fine = Georeference(
+        p_clean.label, "review", confidence="low", lat=45.0, lon=5.0, radius_m=8_000,
+        places=[("Regio Alpha", reg), ("Vallemont", site), ("Borgo Nuovo", None)],
+        point=geometry.Point(45.0, 5.0, 8.0, [site], "place"),
+    )
+    assert damaged.should_recover(p_clean, g_fine) is False
+
+    # Accepted or medium coarse -> NOT eligible.
+    g_med = Georeference(
+        p_clean.label, "review", confidence="medium", lat=45.0, lon=5.0, radius_m=120_000,
+        places=[("Regio Alpha", reg), ("Vallemont", None)],
+        point=geometry.Point(45.0, 5.0, 120.0, [reg], "place"),
+    )
+    assert damaged.should_recover(p_clean, g_med) is False
+
+    # Abstained with places -> eligible, unless deliberately abstained as vague_unanchored.
+    g_abst = Georeference(p_clean.label, "abstained", places=[("Vallemont", None)])
+    assert damaged.should_recover(p_clean, g_abst) is True
+    g_vague = Georeference(
+        p_clean.label, "abstained", places=[("Vallemont", None)],
+        pathway=["vague_unanchored:abstained"],
+    )
+    assert damaged.should_recover(p_clean, g_vague) is False
+
+    # Abstained with no parsed places -> NOT eligible.
+    p_empty = Parse("In sylvis umbrosis.", places=[])
+    assert damaged.should_recover(p_empty, Georeference(p_empty.label, "abstained")) is False
+
+
+def test_stage4_low_promotion_and_country_centroid_rejection(monkeypatch):
+    adm = _cand(10, "Nordlandia", cc="SE", fclass="A", fcode="ADM1", admin1="07",
+                lat=63.0, lon=14.0)
+    tight = Candidate(
+        11, "Fjellby", "Fjellby", "fuzzy-wide", 1, 63.1, 14.1, "P", "PPL",
+        "SE", "07", None, None, False, ocr_cost=0.5,
+    )
+    loose = Candidate(
+        12, "Kaltberg", "Kaltberg", "fuzzy-wide", 3, 63.2, 14.2, "P", "PPL",
+        "SE", "07", None, None, False, ocr_cost=3.0,
+    )
+    country = _cand(13, "Kingdom of Nord", cc="SE", fclass="A", fcode="PCLI", admin1="00",
+                    lat=62.0, lon=15.0)
+
+    # 1. Tight OCR match strictly inside resolved ADM1 -> review + low (normal priority).
+    p1 = Parse("Nordlandia: Fjellbi.", places=[
+        Place("Nordlandia", "Nordlandia", "as_written", False),
+        Place("Fjellbi", "Fjellbi", "as_written", False),
+    ])
+    g1 = Georeference(
+        p1.label, "review", confidence="very_low", lat=63.0, lon=14.0, radius_m=150_000,
+        country="SE", places=[("Nordlandia", adm), ("Fjellbi", None)],
+        point=geometry.Point(63.0, 14.0, 150.0, [adm], "place"),
+    )
+    monkeypatch.setattr(damaged, "_infer_scope", lambda *a, **kw: ("SE", "07"))
+    monkeypatch.setattr(damaged, "_wide_ocr_candidates", lambda *a, **kw: [tight])
+    monkeypatch.setattr(damaged, "_ask_damaged", lambda *a, **kw: ({"Fjellbi": tight}, None, "ok"))
+    ok1 = damaged.recover(
+        p1, g1, _FakeJudge({}), Hints([], p1.label, focus=None), "TEST", "", "", {},
+    )
+    assert ok1 is True and g1.status == "review" and g1.path == "damaged_recovery"
+    assert g1.confidence == "low" and g1.review_priority == "normal"
+
+    # 2. Loose OCR match (ocr_cost=3.0) inside ADM1 -> stays review + very_low (high priority).
+    p2 = Parse("Nordlandia: Kellburg.", places=[
+        Place("Nordlandia", "Nordlandia", "as_written", False),
+        Place("Kellburg", "Kellburg", "as_written", False),
+    ])
+    g2 = Georeference(
+        p2.label, "review", confidence="very_low", lat=63.0, lon=14.0, radius_m=150_000,
+        country="SE", places=[("Nordlandia", adm), ("Kellburg", None)],
+        point=geometry.Point(63.0, 14.0, 150.0, [adm], "place"),
+    )
+    monkeypatch.setattr(damaged, "_wide_ocr_candidates", lambda *a, **kw: [loose])
+    monkeypatch.setattr(damaged, "_ask_damaged", lambda *a, **kw: ({"Kellburg": loose}, None, "ok"))
+    ok2 = damaged.recover(
+        p2, g2, _FakeJudge({}), Hints([], p2.label, focus=None), "TEST", "", "", {},
+    )
+    assert ok2 is True and g2.status == "review" and g2.confidence == "very_low"
+
+    # 3. Bare country centroid on abstained label with unmatched finer place -> declined.
+    p3 = Parse("Nord: Unknownvik.", places=[
+        Place("Nord", "Nord", "as_written", False),
+        Place("Unknownvik", "Unknownvik", "as_written", False),
+    ])
+    g3 = Georeference(p3.label, "abstained", places=[("Nord", None), ("Unknownvik", None)])
+    monkeypatch.setattr(damaged, "_wide_ocr_candidates", lambda *a, **kw: [country])
+    monkeypatch.setattr(
+        damaged, "_ask_damaged", lambda *a, **kw: ({"Nord": country}, None, "cntry"),
+    )
+    ok3 = damaged.recover(
+        p3, g3, _FakeJudge({}), Hints([], p3.label, focus=None), "TEST", "", "", {},
+    )
+    assert ok3 is False and g3.status == "abstained" and g3.point is None
+
+
 # --- Stage 5: Latin & historical recovery signals & strict gating ------------------------
 
 
@@ -212,7 +335,7 @@ def test_historical_disabled_by_default_and_never_touches_accepted_or_gibberish(
 
     g_gib = loc_on.locate(Parse("Xqzvbnw.", places=[Place("Xqzvbnw", "Xqzvbnw",
                                                           "as_written", False)]))
-    assert g_gib.status == "abstained" and fake.calls == 0
+    assert g_gib.status == "abstained" and fake.historical_calls == 0
 
 
 @needs_index

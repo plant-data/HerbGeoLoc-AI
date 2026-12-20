@@ -408,7 +408,8 @@ def _compute_confidence(
     - `low`: moderate fallback (ADM1/ADM2 <= 50 km or series heading with unmatched places),
       spatial contradiction (> 25 km fine split, > 60 km series-heading split, discarded
       outlier, dropped exact unambiguous place), unverified geographic transcription damage
-      (< 80% similarity or uncorroborated `*`/`!`), or unconfirmed foreign match.
+      (< 80% similarity or uncorroborated `*`/`!`), unconfirmed foreign match, or tightly
+      verified Stage 4 `damaged_recovery` inside a resolved enclosing `ADM1`/`ADM2`.
     - `medium`: fine toponym(s) not found while enclosing place matched, two plausible competing
       sites (narrow margin, multi-country lone name, or judge breaking a > 10 km tie), moderate
       non-exact match, outside curator cover region, or corroborated 80–99% garbled toponym.
