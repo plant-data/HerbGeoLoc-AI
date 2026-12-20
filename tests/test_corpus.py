@@ -256,3 +256,97 @@ def test_collector_date_itinerary_prior_and_safety_guards():
     )
     corpus.route.decide(g_ext, p_solo, None, None, {"Prova": [c_ext]}, external_anchor=True)
     assert g_ext.confidence == "very_low"
+
+
+def test_corpus_stage3_preserves_exact_cross_border_and_blocks_dispersed_homonyms(monkeypatch):
+    # 1. Pass 3B: regional prior must never override an accepted/high exact match already
+    #    corroborated by a series heading anchor, nor downgrade an exact site to a fuzzy match.
+    prior = corpus.EmpiricalPrior(
+        regions=(("IT", "10"), ("IT", "18")),
+        label="Marche/Umbria",
+        scope="dataset",
+    )
+    c_exact = _mk_cand("Cima Confine", 42.83, 13.15, gid=9101, cc="IT", admin1="07",
+                       admin2="RI", fclass="T", fcode="PK")
+    c_head = _mk_cand("Massiccio Test", 42.90, 13.22, gid=9102, cc="IT", admin1="10",
+                      admin2=None, fclass="T", fcode="MTS")
+    c_fuzzy = _mk_cand("Cima Confino", 42.90, 12.94, gid=9103, cc="IT", admin1="18",
+                       admin2="PG", fclass="T", fcode="PK")
+    c_fuzzy.method = "fuzzy"
+    c_fuzzy.edits = 1
+
+    class _StubLocator:
+        focus = corpus.route.DEFAULT_FOCUS
+        judge = None
+
+        def _locate_standard(self, parse, **_kw):
+            pt = corpus.geometry.Point(c_fuzzy.lat, c_fuzzy.lon, 0.6, [c_fuzzy], "place")
+            g = Georeference(
+                parse.label, status="review", lat=c_fuzzy.lat, lon=c_fuzzy.lon, radius_m=600,
+                country="IT", places=[("Cima Confine", c_fuzzy)], point=pt, confidence="medium",
+            )
+            return g, parse, Hints(label=parse.label), {"Cima Confine": [c_fuzzy]}
+
+    p_b = Parse("Massiccio Test, Cima Confine.",
+                places=[Place("Cima Confine", "Cima Confine", "as_written", False)])
+    g_corr = Georeference(
+        p_b.label, status="accepted", confidence="high", lat=c_exact.lat, lon=c_exact.lon,
+        radius_m=600, country="IT", places=[("Cima Confine", c_exact)],
+        point=corpus.geometry.Point(c_exact.lat, c_exact.lon, 0.6, [c_exact], "place"),
+        heading_anchors=[c_head],
+    )
+    assert corpus._recover_via_regional_prior(
+        _StubLocator(), p_b, g_corr, Hints(label=p_b.label), corpus.CorpusIndex(),
+        prior, False, "FI", "", "",
+    ) is False
+    # Even without a heading anchor (review/low), exact -> fuzzy downgrade must be rejected.
+    g_uncorr = Georeference(
+        p_b.label, status="review", confidence="low", lat=c_exact.lat, lon=c_exact.lon,
+        radius_m=600, country="IT", places=[("Cima Confine", c_exact)],
+        point=corpus.geometry.Point(c_exact.lat, c_exact.lon, 0.6, [c_exact], "place"),
+    )
+    assert corpus._recover_via_regional_prior(
+        _StubLocator(), p_b, g_uncorr, Hints(label=p_b.label), corpus.CorpusIndex(),
+        prior, False, "FI", "", "",
+    ) is False
+
+    # 2. Pass 3A on a dispersed dataset (no regional prior): reject multi-country exact homonyms
+    #    on unanchored labels and reject uncorroborated cross-country jumps on located sites.
+    idx = corpus.CorpusIndex()
+    c_at = _mk_cand("NeustadtTest", 48.00, 16.23, gid=9201, cc="AT", admin1="03", admin2="306")
+    for _ in range(4):
+        st = _mk_high_state("Austria, NeustadtTest.", "NeustadtTest", c_at)
+        idx.add_record(st[0], st[1])
+    idx.build_keys()
+
+    monkeypatch.setattr(
+        corpus, "_exact_country_count",
+        lambda name: 3 if "neustadt" in name.lower() else 1,
+    )
+    p_unanc = Parse("NeustadtTest: Waldtal.", places=[
+        Place("NeustadtTest", "NeustadtTest", "as_written", False),
+        Place("Waldtal", "Waldtal", "as_written", False),
+    ])
+    g_abs = Georeference(p_unanc.label, status="abstained", confidence="none")
+    assert corpus._recover_via_lexicon(
+        Locator(use_judge=False), p_unanc, g_abs, Hints(label=p_unanc.label),
+        {}, idx, None, False, "FI", "", "",
+    ) is False
+
+    # Even if unique in GeoNames, an already-located DE site cannot jump to uncorroborated AT.
+    monkeypatch.setattr(corpus, "_exact_country_count", lambda _name: 1)
+    c_de = _mk_cand("WaldseeTest", 47.82, 8.18, gid=9202, cc="DE", admin1="01", admin2="083")
+    c_de.method = "fuzzy"
+    p_de = Parse("NeustadtTest: WaldseeTest.", places=[
+        Place("NeustadtTest", "NeustadtTest", "as_written", False),
+        Place("WaldseeTest", "WaldseeTest", "as_written", False),
+    ])
+    g_de = Georeference(
+        p_de.label, status="review", confidence="very_low", lat=c_de.lat, lon=c_de.lon,
+        radius_m=3000, country="DE", places=[("NeustadtTest", None), ("WaldseeTest", c_de)],
+        point=corpus.geometry.Point(c_de.lat, c_de.lon, 3.0, [c_de], "place"),
+    )
+    assert corpus._recover_via_lexicon(
+        Locator(use_judge=False), p_de, g_de, Hints(label=p_de.label),
+        {"NeustadtTest": [], "WaldseeTest": [c_de]}, idx, None, False, "FI", "", "",
+    ) is False

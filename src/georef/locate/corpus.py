@@ -34,6 +34,7 @@ import re
 import threading
 from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 
 import duckdb
 
@@ -68,6 +69,23 @@ _UNKNOWN_COLLECTORS = frozenset({
 })
 #: Exact calendar date (YYYY-MM-DD); year-only, month-only, and ranges are excluded.
 _EXACT_DATE_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$")
+
+
+@lru_cache(maxsize=4096)
+def _exact_country_count(name: str) -> int:
+    """Number of distinct countries holding an exact GeoNames place named `name`."""
+    if not name or not index.DATABASE.exists():
+        return 0
+    k = index.query_keys([name.replace("*", "")])[0][0]
+    if not k:
+        return 0
+    row = index.shared().execute(
+        "select count(distinct p.cc) from keys k "
+        "join names n using (key_id) join places p using (geonameid) "
+        "where k.key = ? and p.cc is not null",
+        [k],
+    ).fetchone()
+    return int(row[0]) if row and row[0] else 0
 
 
 def _norm_collector(collector: str) -> str:
@@ -1402,8 +1420,15 @@ def _recover_via_lexicon(
         )
         if unanchored_label:
             # On completely unanchored labels (no country, region, cover, heading, peer, or prior),
-            # require a genuinely recurring dataset locality (n_localities >= 2).
-            hits = [h for h in hits if h.entry.n_localities >= 2]
+            # require a genuinely recurring dataset locality (n_localities >= 2) and reject exact
+            # multi-country homonyms in GeoNames (e.g. 'Baden' in AT/DE/CH).
+            raw_cc_n = _exact_country_count(raw_span)
+            hits = [
+                h for h in hits
+                if h.entry.n_localities >= 2
+                and raw_cc_n < 2
+                and _exact_country_count(h.entry.candidate.name) < 2
+            ]
         if not hits:
             continue
         # If multiple distant clusters matched with a narrow tie and no judge, do not guess.
@@ -1561,6 +1586,15 @@ def _recover_via_lexicon(
         old_pt = geo.point
         old_site = old_pt.on[0]
         new_site = pt.on[0]
+        # On a dispersed dataset (no active regional prior), never jump an already-located
+        # site across countries onto an uncorroborated lexicon hit.
+        if not prior_regions and old_site.cc and new_site.cc and old_site.cc != new_site.cc:
+            new_others = [
+                c for t, c in chosen_pairs
+                if c is not None and c is not new_site and t not in geo.heading_places
+            ]
+            if not route.corroborated(new_site, new_others):
+                return False
         old_in_prior = _site_in_regions(geo, prior_regions) if prior_regions else True
         new_a1, _, _ = candidate_admin(new_site)
         new_in_prior = bool(prior_regions and (new_site.cc, new_a1) in prior_regions)
@@ -1655,6 +1689,23 @@ def _recover_via_regional_prior(
     prior_regions = set(prior.regions)
     already_in_prior = _site_in_regions(geo, prior_regions)
 
+    # Guard 1B: never pull an already-accepted high-confidence exact match across an
+    # administrative border when it is already corroborated by a series heading anchor
+    # or an exact local partner on the same label.
+    if geo.status == "accepted" and geo.confidence == "high" and geo.point and geo.point.on:
+        old_site = geo.point.on[0]
+        if old_site.method == "exact":
+            others = [
+                c for t, c in geo.places
+                if c is not None and c is not old_site and t not in geo.heading_places
+            ]
+            heading_ok = any(
+                gap_km(old_site, h) <= route.HEADING_SPLIT_KM
+                for h in geo.heading_anchors
+            )
+            if heading_ok or route.corroborated(old_site, others, exact_only=True):
+                return False
+
     # Trigger only when abstained, currently outside the dominant prior region(s), or in an
     # unresolved narrow-margin / foreign / low-confidence ambiguity.
     need_prior = (
@@ -1689,6 +1740,22 @@ def _recover_via_regional_prior(
         return False
     if not _site_in_regions(new_geo, prior_regions):
         return False
+
+    # Guard 1A: never let a soft regional prior downgrade an exact fine Stage 2 site into
+    # a non-exact / fuzzy spelling match across a border.
+    if geo.point is not None and geo.point.on:
+        old_site = geo.point.on[0]
+        new_site = new_geo.point.on[0]
+        if old_site.method == "exact" and not is_unit(old_site):
+            new_span = next((t for t, x in new_geo.places if x is new_site), new_site.name)
+            new_pl = next((p for p in new_parse.places if p.text == new_span), None)
+            if new_site.method != "exact" or route.spelling(
+                new_site,
+                new_pl.reading if new_pl is not None else None,
+                new_span,
+                new_pl.query if new_pl is not None else "",
+            ):
+                return False
 
     # Require genuine improvement: escaped abstention, brought an unanchored out-of-prior
     # homonym into the dataset's dominant region, or tightened a coarse fallback.
