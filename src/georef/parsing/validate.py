@@ -163,9 +163,9 @@ def _elevation(raw: dict, label: str, dropped: list[str]) -> Elevation | None:
         unit = ""
     if unit and ground.find_span(unit, actual) is None:
         # The model cut the span short of a unit written right beside it ("a m. 380":
-        # span "380", unit "m."): widen the span to the label's own text.
+        # span "380", unit "m" or "m."): widen the span to the label's own text.
         u, a = re.escape(unit.strip()), re.escape(actual)
-        beside = re.search(rf"{u}\s*{a}|{a}\s*{u}", label, re.IGNORECASE)
+        beside = re.search(rf"{u}\.?\s*{a}|{a}\s*{u}\.?", label, re.IGNORECASE)
         if beside:
             actual = beside.group(0)
     if unit and ground.find_span(unit, actual) is None:
@@ -180,7 +180,7 @@ def _elevation(raw: dict, label: str, dropped: list[str]) -> Elevation | None:
 
 
 def _relation(raw: dict, label: str, places: list[Place],
-              dropped: list[str]) -> Relation | None:
+              dropped: list[str], habitat: list[str] = ()) -> Relation | None:
     text = raw.get("text") or raw.get("span") or raw.get("verbatim_span") or ""
     actual = ground.find_span(text, label) if isinstance(text, str) else None
     if actual is None:
@@ -191,6 +191,7 @@ def _relation(raw: dict, label: str, places: list[Place],
         dropped.append(f"relations: kind {kind!r} of {actual!r} is not one of {KINDS}")
         return None
     texts = [p.text for p in places]
+    hab_folded = [ground.fold(h) for h in habitat]
     anchors = []
     for anchor in _strings(raw.get("anchors")):
         grounded = ground.find_span(anchor, label)
@@ -198,6 +199,10 @@ def _relation(raw: dict, label: str, places: list[Place],
             dropped.append(f"relations: anchor {anchor!r} is not in the label")
             continue
         if grounded not in texts:
+            gf = ground.fold(grounded)
+            if gf and any(gf in hf for hf in hab_folded):
+                dropped.append(f"relations: anchor {grounded!r} is inside habitat; skipped")
+                continue
             # An anchor is a named place by definition: list it, and say so.
             places.append(Place(text=grounded, query=grounded.replace("*", "").strip(),
                                 reading="as_written",
@@ -256,7 +261,7 @@ def validate(record: dict, label: str) -> Parse:
     elevations = [e for raw in _dicts(record.get("elevations"))
                   if (e := _elevation(raw, label, dropped)) is not None]
     relations = [r for raw in _dicts(record.get("relations"))
-                 if (r := _relation(raw, label, places, dropped)) is not None]
+                 if (r := _relation(raw, label, places, dropped, habitat)) is not None]
 
     risk = record.get("transcription_risk")
     risk = risk.strip().lower() if isinstance(risk, str) else None

@@ -49,7 +49,7 @@ Flags:
 - `--finalize` — run Stages 3–5 across all completed Stage 2 batch checkpoints
 - `--single-batch` — run Stage 3–5 immediately on a single batch
 - `--merge` — merge batch outputs back to full Darwin Core CSV + `_small.csv`
-- `--prompt VERSION` — parser prompt version (default `v6`)
+- `--prompt VERSION` — parser prompt version (default `v7`; `v6` also available)
 - `--workers N` — Stage 1 parse workers (default `4`)
 - `--locate-workers N` — Stages 2–5 workers (default `2`)
 - `--no-judge` — disable LLM disambiguation judge

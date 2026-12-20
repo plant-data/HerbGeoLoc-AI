@@ -76,6 +76,14 @@ def _find_literal_or_folded(needle: str, label: str) -> tuple[int, int] | None:
             start = idx[m.start()]
             end = idx[m.end() - 1] + 1
             return start, end
+    # OCR often inserts or drops spaces around hyphens ("Böhmisch- Leipa" vs "Böhmisch-Leipa").
+    if "-" in folded_needle:
+        flex = r"\s*-\s*".join(re.escape(part) for part in re.split(r"\s*-\s*", folded_needle))
+        m = re.search(r"(?<!\w)" + flex + r"(?!\w)", hay)
+        if m:
+            start = idx[m.start()]
+            end = idx[m.end() - 1] + 1
+            return start, end
     return None
 
 

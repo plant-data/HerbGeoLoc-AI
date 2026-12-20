@@ -14,7 +14,7 @@ from importlib import resources
 
 from georef.parsing.schema import REPLY_SCHEMA
 
-DEFAULT_VERSION = "v6"
+DEFAULT_VERSION = "v7"
 
 
 @dataclass(frozen=True)

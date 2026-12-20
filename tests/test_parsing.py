@@ -213,6 +213,12 @@ def test_validate_elevations_require_written_numbers_and_units():
         "Nel torrente Degaus presso Villa Gantina (Carnia) a m. 380.*",
     ).elevations[0]
     assert (wide.text, wide.unit) == ("m. 380.*", "m.")
+    wide_nodot = validate(
+        _empty(elevations=[{"text": "623", "min": 623, "max": 623, "unit": "m",
+                            "qualifier": "single"}]),
+        "Surpierre, bord des roches, m. 623.",
+    ).elevations[0]
+    assert (wide_nodot.text, wide_nodot.unit) == ("m. 623", "m")
 
 
 def test_validate_relations_add_missing_anchors_and_drop_invalid():
@@ -234,6 +240,19 @@ def test_validate_relations_add_missing_anchors_and_drop_invalid():
         {"text": "greti del fiume", "kind": "along", "anchors": ["fiume Inn"]},
     ]), OETZ)
     assert bad.relations == [] and len(bad.dropped) == 3
+
+    # Ecological phrases already in habitat must never be promoted to places via relation anchors.
+    eco = validate(_empty(
+        places=["Ober- bayern"],
+        habitat=["zwischen Moosen und Farnen"],
+        relations=[{"text": "zwischen Moosen und Farnen", "kind": "between",
+                    "anchors": ["Moosen", "Farnen"]}],
+    ), "Deutschland: Ober- bayern, zwischen Moosen und Farnen.")
+    assert eco.place_texts() == ["Ober- bayern"]
+    assert eco.relations == []
+    # Hyphen-space OCR variation snaps back to exact label characters.
+    assert ground.find_span("Oberbayern", "Oberbayern") == "Oberbayern"
+    assert ground.find_span("Böhmisch-Leipa", "bei Böhmisch- Leipa, Felsen.") == "Böhmisch- Leipa"
 
 
 def test_validate_handles_garbage_and_transcription_risk():
@@ -264,9 +283,11 @@ def test_parse_reply_forgiving_packaging_and_raises_on_unreadable():
 
 def test_prompt_v6_contract_prefix_stability_and_fingerprint():
     p = _prompt.load()
-    assert p.version == "v6" and _prompt.versions() == ["v6"]
-    for key in REPLY_SCHEMA["required"]:
-        assert f'"{key}"' in p.system, f"prompt missing {key!r}"
+    assert p.version == "v7" and _prompt.versions() == ["v6", "v7"]
+    for ver in _prompt.versions():
+        pv = _prompt.load(ver)
+        for key in REPLY_SCHEMA["required"]:
+            assert f'"{key}"' in pv.system, f"prompt {ver} missing {key!r}"
     messages = p.messages(LABEL)
     assert [m["role"] for m in messages] == ["system", "user"]
     assert messages[1]["content"] == f"Label: {LABEL}"
@@ -276,13 +297,14 @@ def test_prompt_v6_contract_prefix_stability_and_fingerprint():
 
 
 def test_v6_prompt_examples_validate_cleanly_and_do_not_leak_benchmark():
-    p = _prompt.load("v6")
-    blocks = re.findall(r"Label:\s*(.+?)\n(\{.+?\})(?:\n|$)", p.system)
-    assert len(blocks) >= 8
-    for lbl, raw_json in blocks:
-        reply = json.loads(raw_json)
-        res = validate(reply, lbl)
-        assert res.ok and res.dropped == [], f"v6 example failed: {lbl!r} -> {res.dropped}"
+    for ver in _prompt.versions():
+        p = _prompt.load(ver)
+        blocks = re.findall(r"Label:\s*(.+?)\n(\{.+?\})(?:\n|$)", p.system)
+        assert len(blocks) >= 8, f"{ver} has too few examples"
+        for lbl, raw_json in blocks:
+            reply = json.loads(raw_json)
+            res = validate(reply, lbl)
+            assert res.ok and res.dropped == [], f"{ver} example failed: {lbl!r} -> {res.dropped}"
 
     bench_files = sorted((ROOT / "benchmark").glob("*.csv"))
     if bench_files:

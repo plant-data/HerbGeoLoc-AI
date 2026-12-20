@@ -359,7 +359,7 @@ def _write_batch_csv(rows: list[dict[str, str]], states: list, out_csv: Path) ->
 def run_stage1_stage2(
     batch_path: Path,
     ckpt_path: Path,
-    prompt_version: str = "v6",
+    prompt_version: str = "v7",
     workers: int = 4,
     locate_workers: int = 2,
     use_judge: bool = True,
@@ -680,7 +680,7 @@ def finalize_batches(
 def run_batch(
     batch_path: Path,
     out_csv: Path,
-    prompt_version: str = "v6",
+    prompt_version: str = "v7",
     workers: int = 4,
     locate_workers: int = 2,
     use_judge: bool = True,
@@ -787,7 +787,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="One or more 1-based batch numbers to georeference")
     ap.add_argument("--merge", action="store_true",
                     help="Join all completed batch outputs back onto every row of --src")
-    ap.add_argument("--prompt", default="v6")
+    ap.add_argument("--prompt", default="v7")
     ap.add_argument("--workers", type=int, default=4,
                     help="Stage 1 parse workers (default: 4)")
     ap.add_argument("--locate-workers", type=int, default=None,

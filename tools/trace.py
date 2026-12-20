@@ -812,14 +812,14 @@ try {{
 # ----------------------------------------------------------------------------------------
 
 
-def make(model=None, use_judge=True, prompt_version="v6"):
+def make(model=None, use_judge=True, prompt_version="v7"):
     ep = _client.endpoint(model)
     _server.ensure_mlx_server(ep, max_prompt_cache_size=_server.DEFAULT_STAGE2_CACHE_SIZE)
     return (Parser(ep, prompt_version=prompt_version, cache=CACHE / "parse.jsonl"),
             L.Locator(ep, cache=CACHE / "judge.jsonl", use_judge=use_judge))
 
 
-def serve(port: int, model, use_judge: bool, prompt_version: str = "v6") -> None:
+def serve(port: int, model, use_judge: bool, prompt_version: str = "v7") -> None:
     parser, locator = make(model, use_judge, prompt_version=prompt_version)
 
     class Handler(BaseHTTPRequestHandler):
@@ -857,7 +857,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("label", nargs="*")
     ap.add_argument("--model", default=None)
-    ap.add_argument("--prompt", default="v6", help="Parser prompt version (default: v6)")
+    ap.add_argument("--prompt", default="v7", help="Parser prompt version (default: v7)")
     ap.add_argument("--collection", default=None)
     ap.add_argument("--collector", default="")
     ap.add_argument("--date", default="")
