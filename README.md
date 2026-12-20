@@ -17,6 +17,8 @@ Environment variables (for any OpenAI-compatible LLM server, default `http://loc
 - `GEOREF_MODEL` — named endpoint preset (default `gemma4`)
 - `GEOREF_FOCUS` — default geographic focus (`IT`, `IT,CH,AT`, or `world`)
 
+> **Hardware note:** Default server, KV-cache, and worker configurations (`--workers 4`, `--locate-workers 2`, `mlx_lm.server --prompt-cache-size 3`, DuckDB memory caps) are optimized to run locally on a **MacBook Air M3 with 24 GB RAM**. On machines with more or less memory, adjust worker counts and server cache settings accordingly.
+
 ## Commands & Flags
 
 ### Index builders
